@@ -5,16 +5,19 @@
 //|                                                                  |
 //| It reads the guardian's alert queue and the mutex heartbeat and  |
 //| makes every network request: the Telegram messages, the network  |
-//| heartbeat ping of the hosted check, and the one read only        |
-//| command. THE GUARDIAN MAKES NO NETWORK CALL AND WAITS ON NOTHING |
-//| THIS SERVICE DOES. Nothing this service writes is read by any    |
-//| decision path of the guardian: it writes no file, and two global |
-//| variables only, the acknowledgement AG_TGACK_<login>, which can  |
-//| only make the guardian forget events already sent, and the       |
-//| refusal it has reported, AG_TGREFSEEN_<login>. It sends no order |
-//| and has no path to an input, a lock, a limit or the state        |
-//| machine: no command can unlock, widen a limit or stop the        |
-//| guardian (TG-8 (B)).                                             |
+//| heartbeat ping of the hosted check, the status command and, on   |
+//| this personal edition, the Telegram lock card. THE GUARDIAN      |
+//| MAKES NO NETWORK CALL AND WAITS ON NOTHING THIS SERVICE DOES. It |
+//| writes no file and three global variables: the acknowledgement   |
+//| AG_TGACK_<login>, which can only make the guardian forget events |
+//| already sent; the refusal it has reported, AG_TGREFSEEN_<login>; |
+//| and THE ONE WRITE PATH TO A LOCK, the request AG_TGLOCKREQ_      |
+//| <login>, written at one site at the Lock press of a card (PTL-1, |
+//| PTL-5 Q1 (A)). The guardian takes that request like a click of   |
+//| its own panel, through every check the panel's request meets, so |
+//| the write can only lock: the service sends no order and has no   |
+//| path to an input, a limit or the state machine, and no command   |
+//| can unlock, widen a limit or stop the guardian.                  |
 //|                                                                  |
 //| The three inputs hold secrets. No journal line carries a token, |
 //| a chat id or a URL: every request's line names its class, its    |
@@ -23,12 +26,14 @@
 #property service
 #property copyright   "AccountGuardian"
 #property version     "1.00"
-#property description "Alerts service of the account guardian: reads the guardian's alert queue and sends its Telegram messages, the network heartbeat ping and the reply to the one read only command. Optional: an empty field turns its channel off and leaves the guardian unaffected."
+#property description "Alerts service of the account guardian: reads the guardian's alert queue and sends its Telegram messages, the network heartbeat ping, the reply to the status command and the Manual Lockout card of a lock text. Optional: an empty field turns its channel off and leaves the guardian unaffected."
 
 #include <AccountGuardian/AlertQueue.mqh>
 #include <AccountGuardian/AlertJson.mqh>
 #include <AccountGuardian/AlertText.mqh>
 #include <AccountGuardian/AlertTextEn.mqh>
+#include <AccountGuardian/AlertLockText.mqh>
+#include <AccountGuardian/AlertLockTextEn.mqh>
 
 //--- TG-6 as amended by TG-1 (B): entered by the owner when the service is
 //--- added. Optional class (Q4/F9 read onto the service): empty turns the
@@ -41,12 +46,20 @@ input string NetworkHeartbeatUrl = "";   // Hosted check ping URL (empty: networ
 input ENUM_AG_TG_LANGUAGE TelegramLanguage = AG_TG_LANG_ENGLISH;   // Alert language
 
 //--- compile time constants, never inputs (the AG_MUTEX_STALE precedent)
-#define AG_SVC_BUILD_LABEL       "LANG"
+#define AG_SVC_BUILD_LABEL       "PTL1"
 #define AG_SVC_TIMEOUT_MS        2000   // every request (plan 6.1.4)
 #define AG_SVC_FINAL_TIMEOUT_MS  1500   // the one attempt at a terminal close (TG-13 (B))
 #define AG_SVC_SEND_GAP          3      // seconds between two messages (plan 6.4.5)
 #define AG_SVC_PING_SECONDS      60     // TG-2.2
-#define AG_SVC_POLL_SECONDS      60     // TG-14 (A)
+#define AG_SVC_POLL_SECONDS      10     // the idle poll, PTL-5 Q6 (A); TG-14 reopened on this edition (PTL-0)
+//--- the Telegram lock, section 16 of the plan of the personal Telegram lock
+#define AG_SVC_CARD_POLL_SECONDS 2      // the poll while a card or its review is open, Q7 (A)
+#define AG_SVC_CARD_BACKOFF_MAX  10     // a failed poll's backoff cap while a card is open (section 4)
+#define AG_SVC_CARD_SECONDS      120    // the card's choice stage, from its send (Q9 (A))
+#define AG_SVC_REVIEW_SECONDS    60     // a review, from its opening (Q9 (A), ML-15)
+#define AG_SVC_ARM_SECONDS       3      // Lock is added this long after the review opens (Q17 (A), ML-40)
+#define AG_SVC_RESULT_SECONDS    20     // the guardian's answer is awaited this long after the write (Q14 (A))
+#define AG_SVC_STATUS_DAILY_HOUR 8      // the status slot sent in every state (Q21 (C), Q22 (B))
 #define AG_SVC_HOLD_SECONDS      60     // the in place restart merge (plan 6.4.3)
 #define AG_SVC_RELEASE_GRACE     5      // a release with no stop event (item 4)
 #define AG_SVC_START_GRACE       60     // not running, at the service's start (item 4)
@@ -105,6 +118,7 @@ long     g_out_ack[];       // the acknowledgement this message carries, 0 for n
 long     g_out_local[];     // the event's local time, for the delay line
 long     g_out_notkept[];
 long     g_out_heldback[];
+bool     g_out_silent[];    // sent with disable_notification (Q23 (B)), set by AgTgSilent at the enqueue
 int      g_out_count = 0;
 
 //--- sending
@@ -118,8 +132,56 @@ datetime g_svc_fail_since   = 0;      // the first failure of an outage, 0 when 
 datetime g_svc_last_ping    = 0;
 datetime g_svc_last_ping_log = 0;
 datetime g_svc_last_poll    = 0;
-int      g_svc_poll_interval = AG_SVC_POLL_SECONDS;
+int      g_svc_poll_fails   = 0;      // failed or unparsed polls in a row (section 4 of the Telegram lock)
 long     g_svc_offset       = 0;
+
+//--- the Telegram lock (PTL-1, PTL-5), the service's side: the lock texts, the
+//--- session number every button names, and the requests of the card waiting
+//--- for the network, first in first out
+string   g_svc_lock_texts[];           // every accepted lock text, built in OnStart
+int      g_svc_lock_text_count = 0;
+long     g_svc_session      = 0;      // TimeLocal at OnStart, ten digits (16.3)
+#define AG_SVC_OP_ANSWER 1            // an answer to a press
+#define AG_SVC_OP_CARD   2            // the card's send
+#define AG_SVC_OP_EDIT   3            // an edit of the card
+int      g_op_kind[];
+string   g_op_text[];                 // the answer's text, or the card's text
+string   g_op_ref[];                  // the callback id of an answer
+string   g_op_keys[];                 // the inline keyboard of a send or an edit, as JSON
+int      g_op_card[];                 // the card a send or an edit belongs to
+int      g_op_count = 0;
+//--- the card, in memory only: a restart or a login change kills it (Q9 (A));
+//--- every timer counts on GetTickCount64, so a step of the wall clock moves none (16.4)
+#define AG_SVC_FROZEN_SECONDS 120     // the server clock not moving this long reads as frozen (AG_QUOTE_FROZEN_SECONDS)
+#define AG_SVC_VERDICT_WAIT_MS 5000   // a lock's verdict waits this long for the guardian's figures
+int      g_svc_card_next    = 0;      // the last card number of this session
+int      g_svc_card_id      = 0;      // the open card, 0 when none
+int      g_svc_card_stage   = AG_TGLOCK_STAGE_NONE;
+ulong    g_svc_card_opened  = 0;      // the tick count at the card's send
+ulong    g_svc_card_review  = 0;      // at the review's opening
+int      g_svc_card_form    = 0;      // the choice: AG_TGLOCK_FORM_DURATION or AG_TGLOCK_FORM_END_OF_DAY
+int      g_svc_card_p       = 0;      // its minutes, or the day number of the anchor the review showed
+long     g_svc_card_length  = 0;      // the length the review showed, seconds
+datetime g_svc_card_end     = 0;      // the end the review showed, server time
+datetime g_svc_card_local_end = 0;    // the same end on the computer's clock
+string   g_svc_card_used    = "|";    // the buttons used, as |15|BACK|
+//--- the request written at a Lock press, followed to its verdict whatever
+//--- happens to its card meanwhile: a new lock text closes the card, never the
+//--- request, so a refusal or no answer is always heard (Q14 (A)). One request
+//--- is in flight at a time; a login change ends it, its result out of reach.
+long     g_svc_req_stamp    = 0;      // T of the request in flight, 0 when none
+int      g_svc_req_card     = 0;      // the card that wrote it
+long     g_svc_req_msg      = 0;      // that card's message id, for the verdict edit
+ulong    g_svc_req_sent     = 0;      // the tick count at the write
+int      g_svc_req_code     = 0;      // the guardian's result code, 0 while none came
+ulong    g_svc_req_code_at  = 0;      // the tick count when it came
+datetime g_svc_req_prev_until = 0;    // the guardian's effective end before the press
+datetime g_svc_req_est_end  = 0;      // the end the request asks for, as the service reckons it at the press
+int      g_svc_msg_card     = 0;      // the card whose message id is known
+long     g_svc_msg_id       = 0;      // that card's message id
+bool     g_svc_late_sent    = false;  // the late press message of this start has gone (Q11 (B))
+datetime g_svc_server_seen  = 0;      // the server clock as last seen, and the tick count it last moved
+ulong    g_svc_server_moved = 0;
 
 //--- the guardian's liveness
 int      g_svc_live         = AG_SVC_LIVE_UNKNOWN;
@@ -404,6 +466,76 @@ string AgSvcFinish(const string text, const long not_kept, const long held_back,
                        : AgTgEnFinish(text, not_kept, held_back, delay_seconds, build_line);
   }
 
+//+------------------------------------------------------------------+
+//| THE LANGUAGE SWITCH OF THE TELEGRAM LOCK: the texts of           |
+//| AlertLockText.mqh or AlertLockTextEn.mqh, by the same input      |
+//| (PTL-5 Q19 (A)).                                                 |
+//+------------------------------------------------------------------+
+string AgSvcLockTextCard(const AgTgCommon &c)
+  {
+   return g_svc_hebrew ? AgTgLockTextCard(c) : AgTgEnLockTextCard(c);
+  }
+
+string AgSvcLockTextReview(const AgTgCommon &c, const int form, const long length, const datetime end,
+                           const datetime local_end, const long positions, const long pendings,
+                           const bool frozen, const datetime locked_until, const bool armed)
+  {
+   return g_svc_hebrew ? AgTgLockTextReview(c, form, length, end, local_end, positions, pendings, frozen,
+                                            locked_until, armed, AG_SVC_ARM_SECONDS)
+                       : AgTgEnLockTextReview(c, form, length, end, local_end, positions, pendings, frozen,
+                                              locked_until, armed, AG_SVC_ARM_SECONDS);
+  }
+
+string AgSvcLockTextSent(const AgTgCommon &c)
+  {
+   return g_svc_hebrew ? AgTgLockTextSent(c, AG_SVC_RESULT_SECONDS) : AgTgEnLockTextSent(c, AG_SVC_RESULT_SECONDS);
+  }
+
+string AgSvcLockTextLocked(const AgTgCommon &c, const datetime end)
+  {
+   return g_svc_hebrew ? AgTgLockTextLocked(c, end) : AgTgEnLockTextLocked(c, end);
+  }
+
+string AgSvcLockTextExtended(const AgTgCommon &c, const datetime end)
+  {
+   return g_svc_hebrew ? AgTgLockTextExtended(c, end) : AgTgEnLockTextExtended(c, end);
+  }
+
+string AgSvcLockTextRefused(const AgTgCommon &c, const int code)
+  {
+   return g_svc_hebrew ? AgTgLockTextRefused(c, code) : AgTgEnLockTextRefused(c, code);
+  }
+
+string AgSvcLockTextNoAnswer(const AgTgCommon &c)
+  {
+   return g_svc_hebrew ? AgTgLockTextNoAnswer(c, AG_SVC_RESULT_SECONDS) : AgTgEnLockTextNoAnswer(c, AG_SVC_RESULT_SECONDS);
+  }
+
+string AgSvcLockTextTimedOut(const AgTgCommon &c)
+  {
+   return g_svc_hebrew ? AgTgLockTextTimedOut(c) : AgTgEnLockTextTimedOut(c);
+  }
+
+string AgSvcLockTextNotAvailable(const AgTgCommon &c, const int why)
+  {
+   return g_svc_hebrew ? AgTgLockTextNotAvailable(c, why) : AgTgEnLockTextNotAvailable(c, why);
+  }
+
+string AgSvcLockTextButton(const string action)
+  {
+   return g_svc_hebrew ? AgTgLockTextButton(action) : AgTgEnLockTextButton(action);
+  }
+
+string AgSvcLockTextAnswer(const int which)
+  {
+   return g_svc_hebrew ? AgTgLockTextAnswer(which) : AgTgEnLockTextAnswer(which);
+  }
+
+string AgSvcLockTextOldPress(const AgTgCommon &c)
+  {
+   return g_svc_hebrew ? AgTgLockTextOldPress(c) : AgTgEnLockTextOldPress(c);
+  }
+
 //--- F4: the sign of the account currency, read when a message is rendered
 string AgSvcCurrency() { return AgTgCurrencySign(AccountInfoString(ACCOUNT_CURRENCY)); }
 
@@ -516,8 +648,16 @@ void AgSvcAdvance(const long seq)
    AgSvcAck(seq);
   }
 
+//--- the account protected now, the guardian fresh and ACTIVE or LOCKED (PTL-5 Q21 (C))
+bool AgSvcProtected()
+  {
+   return AgTgProtected(g_svc_live == AG_SVC_LIVE_FRESH && g_svc_have_snap,
+                        g_svc_have_snap ? g_svc_snap.state : AG_TG_STATE_NOT_RUNNING);
+  }
+
+//--- variant is x[0] of an event, for the silent rule of Q23 (B), 0 otherwise
 void AgSvcEnqueue(const string text, const string cls, const long seq, const long ack,
-                  const long event_local, const long not_kept, const long held_back)
+                  const long event_local, const long not_kept, const long held_back, const int variant = 0)
   {
    if(!g_svc_tg_on)
       return;   // Telegram off: nothing waits, nothing piles up in memory
@@ -528,6 +668,7 @@ void AgSvcEnqueue(const string text, const string cls, const long seq, const lon
    ArrayResize(g_out_local, g_out_count + 1);
    ArrayResize(g_out_notkept, g_out_count + 1);
    ArrayResize(g_out_heldback, g_out_count + 1);
+   ArrayResize(g_out_silent, g_out_count + 1);
    g_out_text[g_out_count]     = text;
    g_out_cls[g_out_count]      = cls;
    g_out_seq[g_out_count]      = seq;
@@ -535,6 +676,7 @@ void AgSvcEnqueue(const string text, const string cls, const long seq, const lon
    g_out_local[g_out_count]    = event_local;
    g_out_notkept[g_out_count]  = not_kept;
    g_out_heldback[g_out_count] = held_back;
+   g_out_silent[g_out_count]   = AgTgSilent(cls, variant, AgSvcProtected());
    g_out_count++;
   }
 
@@ -549,6 +691,7 @@ void AgSvcDropFirst()
       g_out_local[i - 1]    = g_out_local[i];
       g_out_notkept[i - 1]  = g_out_notkept[i];
       g_out_heldback[i - 1] = g_out_heldback[i];
+      g_out_silent[i - 1]   = g_out_silent[i];
      }
    g_out_count--;
    ArrayResize(g_out_text, g_out_count);
@@ -558,6 +701,7 @@ void AgSvcDropFirst()
    ArrayResize(g_out_local, g_out_count);
    ArrayResize(g_out_notkept, g_out_count);
    ArrayResize(g_out_heldback, g_out_count);
+   ArrayResize(g_out_silent, g_out_count);
   }
 
 //+------------------------------------------------------------------+
@@ -736,7 +880,7 @@ void AgSvcConvertOne(const AgTgEvent &e, const datetime now, const long not_kept
       g_svc_lock_times[g_svc_lock_count] = e.server_t;
       g_svc_lock_count++;
      }
-   AgSvcEnqueue(AgSvcRender(e), cls, e.seq, e.seq, e.local_t, not_kept, AgSvcTakeHeld(cls));
+   AgSvcEnqueue(AgSvcRender(e), cls, e.seq, e.seq, e.local_t, not_kept, AgSvcTakeHeld(cls), (int)e.x[0]);
   }
 
 //--- the held stop and the start that follows it, one restarted message
@@ -1060,7 +1204,10 @@ string AgSvcStatusText(const datetime now)
   }
 
 //--- TG-15 (A): the local clock's 4 hour slots; a slot missed while the
-//--- service did not run is not sent late
+//--- service did not run is not sent late. On this personal edition (PTL-4,
+//--- PTL-5 Q21 (C), Q22 (B)) the 08:00 slot sends the status in every state,
+//--- the other slots only while the account is not protected; sent without
+//--- sound while protected (Q23 (B))
 void AgSvcStatusSlot(const datetime now)
   {
    long slot = AgTgStatusSlot((long)now);
@@ -1072,7 +1219,8 @@ void AgSvcStatusSlot(const datetime now)
    if(slot == g_svc_last_slot)
       return;
    g_svc_last_slot = slot;
-   AgSvcEnqueue(AgSvcStatusText(now), "STATUS", 0, 0, (long)now, 0, 0);
+   if(AgTgStatusDue(slot, AgSvcProtected(), AG_SVC_STATUS_DAILY_HOUR))
+      AgSvcEnqueue(AgSvcStatusText(now), "STATUS", 0, 0, (long)now, 0, 0);
   }
 
 //+------------------------------------------------------------------+
@@ -1097,11 +1245,13 @@ int AgSvcRequest(const string method, const string url, const string headers, co
   }
 
 //--- one sendMessage body: F10's HTML form, the text escaped and its headline
-//--- bold, or the plain text as rendered
-string AgSvcSendBody(const string text, const bool html)
+//--- bold, or the plain text as rendered; a silent message carries
+//--- disable_notification in both forms alike (Q23 (B))
+string AgSvcSendBody(const string text, const bool html, const bool silent)
   {
    return "{\"chat_id\":\"" + TelegramChatId + "\",\"text\":\"" + AgJsonEscape(html ? AgTgHtmlBold(text) : text)
-        + "\"" + (html ? ",\"parse_mode\":\"HTML\"" : "") + ",\"disable_web_page_preview\":true}";
+        + "\"" + (html ? ",\"parse_mode\":\"HTML\"" : "") + ",\"disable_web_page_preview\":true"
+        + (silent ? ",\"disable_notification\":true" : "") + "}";
   }
 
 //--- one sendMessage, the HTML form first (F10); a 400 to it has the plain
@@ -1109,19 +1259,19 @@ string AgSvcSendBody(const string text, const bool html)
 //--- line carrying the class with " plain". plain_retry false makes it one
 //--- attempt only. True when Telegram took the message.
 bool AgSvcSendText(const string text, const long seq, const string cls, const int timeout_ms, const datetime now,
-                   const bool plain_retry = true)
+                   const bool plain_retry = true, const bool silent = false)
   {
    string url  = "https://api.telegram.org/bot" + TelegramToken + "/sendMessage";
    string head = "Content-Type: application/json; charset=utf-8\r\n";
    string line_cls = cls;
    string answer = "";
    int    err = 0, ms = 0;
-   int    http = AgSvcRequest("POST", url, head, AgSvcSendBody(text, true), timeout_ms, answer, err, ms);
+   int    http = AgSvcRequest("POST", url, head, AgSvcSendBody(text, true, silent), timeout_ms, answer, err, ms);
    if(plain_retry && AgTgPlainAfter(http, true))
      {
       AgInfo(AgTgFailedLine(seq, cls, http, err, ms));
       line_cls = cls + " plain";
-      http = AgSvcRequest("POST", url, head, AgSvcSendBody(text, false), timeout_ms, answer, err, ms);
+      http = AgSvcRequest("POST", url, head, AgSvcSendBody(text, false, silent), timeout_ms, answer, err, ms);
      }
    g_svc_next_send = now + AG_SVC_SEND_GAP;
    if(http == 200)
@@ -1151,7 +1301,7 @@ bool AgSvcSendFirst(const datetime now, const int timeout_ms)
    long delay = (long)now - g_out_local[0];
    string text = AgSvcFinish(g_out_text[0], g_out_notkept[0], g_out_heldback[0],
                             delay > AG_SVC_DELAY_SECONDS ? delay : 0, AgSvcBuildLineOf(g_out_cls[0]));
-   if(!AgSvcSendText(text, g_out_seq[0], g_out_cls[0], timeout_ms, now))
+   if(!AgSvcSendText(text, g_out_seq[0], g_out_cls[0], timeout_ms, now, true, g_out_silent[0]))
       return false;
    if(g_out_ack[0] > 0)
       AgSvcAck(g_out_ack[0]);
@@ -1174,23 +1324,489 @@ void AgSvcPing(const datetime now)
      }
   }
 
+//+------------------------------------------------------------------+
+//| THE TELEGRAM LOCK, the service's side (PTL-1, PTL-5, PTL-6; plan |
+//| docs/PLAN_PERSONAL_TELEGRAM_LOCK_2026-11-22.md sections 3 to 6,  |
+//| 16 and 17). A lock text brings one card; its buttons choose,     |
+//| review and press Lock; the press writes one request number the   |
+//| guardian takes like a click of its own panel, and the guardian's |
+//| result number comes back. Every request keeps the timeout        |
+//| constant and goes out one per loop, before the other network     |
+//| work while a card is open (section 4).                           |
+//+------------------------------------------------------------------+
+//--- the configured chat, compared as text; the value is never journaled
+bool AgSvcFromChat(const string chat_id) { return chat_id != "" && chat_id == TelegramChatId; }
+
+bool AgSvcChatPrivate() { return AgTgChatIsPrivate(TelegramChatId); }
+
+bool AgSvcCardOpen() { return g_svc_card_id > 0; }
+
+//--- the poll's interval now (section 4)
+int AgSvcPollInterval()
+  {
+   return AgTgPollInterval(AgSvcCardOpen(), g_svc_poll_fails, AG_SVC_POLL_SECONDS, AG_SVC_CARD_POLL_SECONDS,
+                           AG_SVC_BACKOFF_MAX, AG_SVC_CARD_BACKOFF_MAX);
+  }
+
+//--- one request of the card waiting for the network
+void AgSvcOpAdd(const int kind, const string text, const string ref, const string keys, const int card)
+  {
+   ArrayResize(g_op_kind, g_op_count + 1);
+   ArrayResize(g_op_text, g_op_count + 1);
+   ArrayResize(g_op_ref, g_op_count + 1);
+   ArrayResize(g_op_keys, g_op_count + 1);
+   ArrayResize(g_op_card, g_op_count + 1);
+   g_op_kind[g_op_count] = kind;
+   g_op_text[g_op_count] = text;
+   g_op_ref[g_op_count]  = ref;
+   g_op_keys[g_op_count] = keys;
+   g_op_card[g_op_count] = card;
+   g_op_count++;
+  }
+
+void AgSvcOpDropFirst()
+  {
+   for(int i = 1; i < g_op_count; i++)
+     {
+      g_op_kind[i - 1] = g_op_kind[i];
+      g_op_text[i - 1] = g_op_text[i];
+      g_op_ref[i - 1]  = g_op_ref[i];
+      g_op_keys[i - 1] = g_op_keys[i];
+      g_op_card[i - 1] = g_op_card[i];
+     }
+   g_op_count--;
+   ArrayResize(g_op_kind, g_op_count);
+   ArrayResize(g_op_text, g_op_count);
+   ArrayResize(g_op_ref, g_op_count);
+   ArrayResize(g_op_keys, g_op_count);
+   ArrayResize(g_op_card, g_op_count);
+  }
+
+//--- the answer to a press goes first among the card's requests, after the
+//--- answers already waiting; one attempt, and it never gates the lock
+//--- (section 11, build facts)
+void AgSvcOpAnswer(const string callback_id, const string text)
+  {
+   if(callback_id == "")
+      return;
+   AgSvcOpAdd(AG_SVC_OP_ANSWER, text, callback_id, "", 0);
+   int at = 0;
+   while(at < g_op_count - 1 && g_op_kind[at] == AG_SVC_OP_ANSWER)
+      at++;
+   for(int i = g_op_count - 1; i > at; i--)
+     {
+      g_op_kind[i] = g_op_kind[i - 1];
+      g_op_text[i] = g_op_text[i - 1];
+      g_op_ref[i]  = g_op_ref[i - 1];
+      g_op_keys[i] = g_op_keys[i - 1];
+      g_op_card[i] = g_op_card[i - 1];
+     }
+   g_op_kind[at] = AG_SVC_OP_ANSWER;
+   g_op_text[at] = text;
+   g_op_ref[at]  = callback_id;
+   g_op_keys[at] = "";
+   g_op_card[at] = 0;
+  }
+
+//--- the requests of a card not sent yet go with it; the answers stay
+void AgSvcOpDropCard(const int card)
+  {
+   int keep = 0;
+   for(int i = 0; i < g_op_count; i++)
+     {
+      if(g_op_kind[i] != AG_SVC_OP_ANSWER && g_op_card[i] == card)
+         continue;
+      g_op_kind[keep] = g_op_kind[i];
+      g_op_text[keep] = g_op_text[i];
+      g_op_ref[keep]  = g_op_ref[i];
+      g_op_keys[keep] = g_op_keys[i];
+      g_op_card[keep] = g_op_card[i];
+      keep++;
+     }
+   g_op_count = keep;
+   ArrayResize(g_op_kind, g_op_count);
+   ArrayResize(g_op_text, g_op_count);
+   ArrayResize(g_op_ref, g_op_count);
+   ArrayResize(g_op_keys, g_op_count);
+   ArrayResize(g_op_card, g_op_count);
+  }
+
+void AgSvcOpClear()
+  {
+   g_op_count = 0;
+   ArrayResize(g_op_kind, 0);
+   ArrayResize(g_op_text, 0);
+   ArrayResize(g_op_ref, 0);
+   ArrayResize(g_op_keys, 0);
+   ArrayResize(g_op_card, 0);
+  }
+
+//--- the keyboards of the card (L14): the four choices in two rows; the review
+//--- with Back; armed, Lock added on a row of its own below Back, so a finger
+//--- aimed at Back never meets Lock where Back was (ML-40); none once sent
+string AgSvcLockButton(const string action)
+  {
+   return AgTgInlineButton(AgSvcLockTextButton(action), AgTgLockCallbackData(g_svc_session, g_svc_card_id, action));
+  }
+
+string AgSvcLockKeys(const int stage)
+  {
+   if(stage == AG_TGLOCK_STAGE_CHOOSE)
+      return "{\"inline_keyboard\":[[" + AgSvcLockButton("15") + "," + AgSvcLockButton("30") + "],["
+             + AgSvcLockButton("60") + "," + AgSvcLockButton("EOD") + "]]}";
+   if(stage == AG_TGLOCK_STAGE_REVIEW)
+      return "{\"inline_keyboard\":[[" + AgSvcLockButton("BACK") + "]]}";
+   if(stage == AG_TGLOCK_STAGE_ARMED)
+      return "{\"inline_keyboard\":[[" + AgSvcLockButton("BACK") + "],[" + AgSvcLockButton("LOCK") + "]]}";
+   return "{\"inline_keyboard\":[]}";
+  }
+
+//--- the common lines of a card's text (Q18 (A)): the guardian's figures when it runs
+void AgSvcLockCommon(AgTgCommon &c) { AgSvcCommonNow(c, g_svc_live == AG_SVC_LIVE_FRESH && g_svc_have_snap); }
+
+//--- the server clock frozen: it has not moved for AG_SVC_FROZEN_SECONDS (L13)
+bool AgSvcServerFrozen() { return GetTickCount64() - g_svc_server_moved >= (ulong)AG_SVC_FROZEN_SECONDS * 1000; }
+
+//--- the review of the open card (L2, L3) with the notes of L13 that apply,
+//--- Lock shown when armed; its end is the one the review showed at its opening
+string AgSvcLockReviewText(const bool armed)
+  {
+   AgTgCommon c;
+   AgSvcLockCommon(c);
+   datetime until = (g_svc_have_snap && g_svc_snap.state == AG_STATE_LOCKED) ? (datetime)g_svc_snap.locked_until : 0;
+   return AgSvcLockTextReview(c, g_svc_card_form, g_svc_card_length, g_svc_card_end, g_svc_card_local_end,
+                              PositionsTotal(), OrdersTotal(), AgSvcServerFrozen(), until, armed);
+  }
+
+//--- an edit of the open card: its text and the keyboard of the stage given
+void AgSvcCardEdit(const string text, const int stage)
+  {
+   AgSvcOpAdd(AG_SVC_OP_EDIT, text, "", AgSvcLockKeys(stage), g_svc_card_id);
+  }
+
+//--- a card ends by time or by its verdict, its last edit already waiting
+void AgSvcCardEnd()
+  {
+   g_svc_card_id    = 0;
+   g_svc_card_stage = AG_TGLOCK_STAGE_NONE;
+  }
+
+//--- every open card closes at a new command, a login change and a restart
+//--- (3.2 steps 3 and 10); its requests not sent yet go with it
+void AgSvcCardClose()
+  {
+   if(g_svc_card_id > 0)
+      AgSvcOpDropCard(g_svc_card_id);
+   AgSvcCardEnd();
+  }
+
+//--- a new card (3.2 step 3): the next number of this session, the four
+//--- choices, sent as a new message without sound (Q23 (B))
+void AgSvcCardStart(const datetime now)
+  {
+   g_svc_card_next   = (g_svc_card_next >= AG_TGLOCK_CARD_MAX) ? 1 : g_svc_card_next + 1;
+   g_svc_card_id     = g_svc_card_next;
+   g_svc_card_stage  = AG_TGLOCK_STAGE_CHOOSE;
+   g_svc_card_opened = GetTickCount64();
+   g_svc_card_used   = "|";
+   AgInfo(AgTgLockCardLine(g_svc_card_id));
+   AgTgCommon c;
+   AgSvcLockCommon(c);
+   AgSvcOpAdd(AG_SVC_OP_CARD, AgSvcLockTextCard(c), "", AgSvcLockKeys(AG_TGLOCK_STAGE_CHOOSE), g_svc_card_id);
+  }
+
+//--- a choice (3.2 step 4): the review of it, with the end it would take at
+//--- the server clock of now, "about" for a duration (Q2 (A)), and the same end
+//--- on the computer's clock; P is the minutes, or the day number of the anchor
+//--- the review shows (16.1)
+void AgSvcCardChoose(const string action)
+  {
+   datetime server = TimeCurrent();
+   datetime local  = TimeLocal();
+   if(action == "EOD")
+     {
+      g_svc_card_form = AG_TGLOCK_FORM_END_OF_DAY;
+      g_svc_card_end  = AgNextDayAnchor(server);
+      g_svc_card_p    = AgTgLockDayNumber(server);
+     }
+   else
+     {
+      g_svc_card_form = AG_TGLOCK_FORM_DURATION;
+      g_svc_card_p    = (int)StringToInteger(action);
+      g_svc_card_end  = (datetime)((long)server + (long)g_svc_card_p * 60);
+     }
+   g_svc_card_length    = (long)g_svc_card_end - (long)server;
+   g_svc_card_local_end = (datetime)((long)local + g_svc_card_length);
+   g_svc_card_review    = GetTickCount64();
+   g_svc_card_stage     = AG_TGLOCK_STAGE_REVIEW;
+   AgInfo(AgTgLockChoiceLine(g_svc_card_id, g_svc_card_form, g_svc_card_p));
+   AgSvcCardEdit(AgSvcLockReviewText(false), AG_TGLOCK_STAGE_REVIEW);
+  }
+
+//--- Lock (3.2 step 6): THE ONE WRITE of the request, at one site and with no
+//--- flush (PTL-5 Q1 (A)); the request is followed from here to its verdict,
+//--- the guardian's answer awaited for 20 s
+void AgSvcCardLock()
+  {
+   long t = (long)TimeLocal();
+   long v = AgTgLockPack(t, g_svc_card_form, g_svc_card_p);
+   GlobalVariableSet(AgGvTgLockReq(g_svc_login), (double)v);
+   datetime server      = TimeCurrent();
+   g_svc_req_stamp      = t;
+   g_svc_req_card       = g_svc_card_id;
+   g_svc_req_msg        = (g_svc_msg_card == g_svc_card_id) ? g_svc_msg_id : 0;
+   g_svc_req_sent       = GetTickCount64();
+   g_svc_req_code       = 0;
+   g_svc_req_prev_until = g_svc_have_snap ? (datetime)g_svc_snap.locked_until : 0;
+   g_svc_req_est_end    = (g_svc_card_form == AG_TGLOCK_FORM_END_OF_DAY) ? AgNextDayAnchor(server)
+                                                                         : (datetime)((long)server + (long)g_svc_card_p * 60);
+   g_svc_card_stage     = AG_TGLOCK_STAGE_WAIT;
+   AgInfo(AgTgLockRequestLine(g_svc_card_id, t, v));
+  }
+
+//--- the verdict edit of the request's own card, sent to that card's message
+//--- even when a newer card has opened meanwhile; no keyboard any more
+void AgSvcRequestEdit(const string text)
+  {
+   long msg = g_svc_req_msg;
+   if(msg <= 0 && g_svc_msg_card == g_svc_req_card)
+      msg = g_svc_msg_id;
+   if(msg > 0)
+      AgSvcOpAdd(AG_SVC_OP_EDIT, text, (string)msg, AgSvcLockKeys(AG_TGLOCK_STAGE_CLOSED), 0);
+  }
+
+//--- the request's verdict is out: its card ends with it when still open
+void AgSvcRequestEnd()
+  {
+   if(g_svc_card_id > 0 && g_svc_card_id == g_svc_req_card)
+      AgSvcCardEnd();
+   g_svc_req_stamp = 0;
+   g_svc_req_card  = 0;
+   g_svc_req_msg   = 0;
+   g_svc_req_code  = 0;
+  }
+
+//--- once a loop while a request is in flight (3.2 step 9): the guardian's
+//--- result for its own stamp only; a lock or an extension waits up to
+//--- AG_SVC_VERDICT_WAIT_MS for the guardian's figures to show its end, then
+//--- names the end the request asked for; a refusal, and no answer within
+//--- 20 s, are an edit and a new message with sound (Q14 (A))
+void AgSvcRequestTick(const ulong tick, const datetime now)
+  {
+   if(g_svc_req_stamp == 0)
+      return;
+   AgTgCommon c;
+   if(g_svc_req_code == 0)
+     {
+      double r    = 0.0;
+      long   t    = 0;
+      int    code = 0;
+      if(GlobalVariableGet(AgGvTgLockRes(g_svc_login), r) && AgTgLockResUnpack(r, t, code) && t == g_svc_req_stamp)
+        {
+         g_svc_req_code    = code;
+         g_svc_req_code_at = tick;
+         AgInfo(AgTgLockResultLine(g_svc_req_card, code, (long)(tick - g_svc_req_sent)));
+        }
+      else
+        {
+         if(AgTgCardStageAt(AG_TGLOCK_STAGE_WAIT, 0, 0, g_svc_req_sent, tick, (ulong)AG_SVC_CARD_SECONDS * 1000,
+                            (ulong)AG_SVC_REVIEW_SECONDS * 1000, (ulong)AG_SVC_ARM_SECONDS * 1000,
+                            (ulong)AG_SVC_RESULT_SECONDS * 1000) != AG_TGLOCK_STAGE_CLOSED)
+            return;
+         AgInfo(AgTgLockNoAnswerLine(g_svc_req_card));
+         AgSvcLockCommon(c);
+         string text = AgSvcLockTextNoAnswer(c);
+         AgSvcRequestEdit(text);
+         AgSvcEnqueue(text, "LOCK_NO_ANSWER", 0, 0, (long)now, 0, 0);
+         AgSvcRequestEnd();
+         return;
+        }
+     }
+   AgSvcLockCommon(c);
+   if(g_svc_req_code == AG_TGLOCK_RES_ENGAGED || g_svc_req_code == AG_TGLOCK_RES_EXTENDED)
+     {
+      bool shown = g_svc_have_snap && g_svc_snap.state == AG_STATE_LOCKED
+                   && (datetime)g_svc_snap.locked_until > g_svc_req_prev_until;
+      if(!shown && tick - g_svc_req_code_at < AG_SVC_VERDICT_WAIT_MS)
+         return;
+      datetime end = shown ? (datetime)g_svc_snap.locked_until : g_svc_req_est_end;
+      AgSvcRequestEdit((g_svc_req_code == AG_TGLOCK_RES_ENGAGED) ? AgSvcLockTextLocked(c, end) : AgSvcLockTextExtended(c, end));
+      AgSvcRequestEnd();
+      return;
+     }
+   string text = AgSvcLockTextRefused(c, g_svc_req_code);
+   AgSvcRequestEdit(text);
+   AgSvcEnqueue(text, "LOCK_REFUSED", 0, 0, (long)now, 0, 0);
+   AgSvcRequestEnd();
+  }
+
+//--- once a loop: the server clock's movement, the request in flight, and the
+//--- card's timers (16.4); a card that waits for its request's verdict is the
+//--- request's to close
+void AgSvcCardTick(const datetime now)
+  {
+   datetime server = TimeCurrent();
+   if(server != g_svc_server_seen)
+     {
+      g_svc_server_seen  = server;
+      g_svc_server_moved = GetTickCount64();
+     }
+   ulong tick = GetTickCount64();
+   AgSvcRequestTick(tick, now);
+   if(g_svc_card_id <= 0)
+      return;
+   if(g_svc_card_stage == AG_TGLOCK_STAGE_WAIT)
+      return;
+   int next = AgTgCardStageAt(g_svc_card_stage, g_svc_card_opened, g_svc_card_review, 0, tick,
+                              (ulong)AG_SVC_CARD_SECONDS * 1000, (ulong)AG_SVC_REVIEW_SECONDS * 1000,
+                              (ulong)AG_SVC_ARM_SECONDS * 1000, (ulong)AG_SVC_RESULT_SECONDS * 1000);
+   if(next == g_svc_card_stage)
+      return;
+   if(next == AG_TGLOCK_STAGE_ARMED)
+     {
+      g_svc_card_stage = AG_TGLOCK_STAGE_ARMED;
+      AgInfo(AgTgLockArmedLine(g_svc_card_id));
+      AgSvcCardEdit(AgSvcLockReviewText(true), AG_TGLOCK_STAGE_ARMED);
+      return;
+     }
+   //--- the choices' 120 s or a review's 60 s are over: the card reads timed out (L10)
+   AgTgCommon c;
+   AgSvcLockCommon(c);
+   AgInfo(AgTgLockTimedOutLine(g_svc_card_id));
+   AgSvcCardEdit(AgSvcLockTextTimedOut(c), AG_TGLOCK_STAGE_CLOSED);
+   AgSvcCardEnd();
+  }
+
+//--- a lock text from the configured chat (3.2 steps 1 to 3): no card when
+//--- the guardian cannot take it or the chat is not private, the reason
+//--- answered instead (Q10 (A), Q12 (A)); else a new card, any open one closed
+void AgSvcLockCommand(const datetime now)
+  {
+   bool fresh = (g_svc_live == AG_SVC_LIVE_FRESH && g_svc_have_snap);
+   int  why   = AgTgLockOfferWhy(AgSvcChatPrivate(), fresh, g_svc_have_snap ? g_svc_snap.state : AG_TG_STATE_NOT_RUNNING);
+   AgSvcCardClose();
+   if(why != 0)
+     {
+      AgInfo(AgTgLockNotOfferedLine(why));
+      AgTgCommon c;
+      AgSvcCommonNow(c, fresh);
+      AgSvcEnqueue(AgSvcLockTextNotAvailable(c, why), "LOCK_NA", 0, 0, (long)now, 0, 0);
+      return;
+     }
+   AgSvcCardStart(now);
+  }
+
+//--- a press of an inline button (3.2 step 5): from the configured private
+//--- chat only, its data naming this session and the open card
+void AgSvcLockPress(const AgTgUpdate &u, const datetime now)
+  {
+   if(!AgSvcFromChat(u.chat_id) || !AgSvcFromChat(u.sender_id))
+     {
+      AgInfo(AgTgLockDroppedLine("chat"));   // not answered: the press is not the configured chat's
+      return;
+     }
+   string action = "";
+   string why    = "";
+   if(!AgTgLockCallbackParse(u.data, g_svc_session, g_svc_card_id, action, why))
+     {
+      AgInfo(AgTgLockDroppedLine(why));
+      AgSvcOpAnswer(u.callback_id, (why == "data") ? "" : AgSvcLockTextAnswer(AG_TGLOCK_ANSWER_CLOSED));
+      if(why == "session" && !g_svc_late_sent)
+        {
+         //--- Q11 (B): a press of a card from before this start brings one
+         //--- message with sound, once per start
+         g_svc_late_sent = true;
+         AgTgCommon c;
+         AgSvcLockCommon(c);
+         AgSvcEnqueue(AgSvcLockTextOldPress(c), "LOCK_OLD", 0, 0, (long)now, 0, 0);
+        }
+      return;
+     }
+   int verdict = AgTgCardPress(g_svc_card_stage, action, g_svc_card_used);
+   if(verdict == AG_TGLOCK_PRESS_LOCK && g_svc_req_stamp != 0)
+      verdict = AG_TGLOCK_PRESS_USED;   // one request in flight at a time: an earlier card's verdict is still awaited
+   if(verdict == AG_TGLOCK_PRESS_USED)
+     {
+      AgInfo(AgTgLockDroppedLine("used"));
+      AgSvcOpAnswer(u.callback_id, AgSvcLockTextAnswer(AG_TGLOCK_ANSWER_USED));
+      return;
+     }
+   g_svc_card_used += action + "|";
+   if(verdict == AG_TGLOCK_PRESS_CHOICE)
+     {
+      AgSvcOpAnswer(u.callback_id, "");
+      AgSvcCardChoose(action);
+      return;
+     }
+   AgTgCommon c;
+   AgSvcLockCommon(c);
+   if(verdict == AG_TGLOCK_PRESS_BACK)
+     {
+      g_svc_card_stage = AG_TGLOCK_STAGE_CHOOSE;
+      AgSvcOpAnswer(u.callback_id, "");
+      AgSvcCardEdit(AgSvcLockTextCard(c), AG_TGLOCK_STAGE_CHOOSE);
+      return;
+     }
+   AgSvcCardLock();
+   AgSvcOpAnswer(u.callback_id, AgSvcLockTextAnswer(AG_TGLOCK_ANSWER_SENT));
+   AgSvcCardEdit(AgSvcLockTextSent(c), AG_TGLOCK_STAGE_WAIT);
+  }
+
+//--- the lock texts and the presses of one poll's answer, through the second
+//--- reader, in their order: a lock text closes the open card at its own place,
+//--- so a later press of that card in the same answer is a press of a closed
+//--- card (3.2 steps 3 and 10); one new card at most per poll, after the loop.
+//--- Returns how many updates this path took, so the inbound line counts only
+//--- the others.
+int AgSvcLockUpdates(const string answer, const datetime now)
+  {
+   AgTgUpdate ups[];
+   long max_id = -1;
+   bool ok     = false;
+   int  n      = AgTgReadUpdates(answer, ups, max_id, ok);
+   int  taken  = 0;
+   bool lock   = false;
+   long now_gmt = (long)TimeGMT();
+   for(int i = 0; i < n; i++)
+     {
+      if(ups[i].kind == AG_TG_UPDATE_CALLBACK)
+        {
+         taken++;
+         AgSvcLockPress(ups[i], now);
+        }
+      else if(ups[i].kind == AG_TG_UPDATE_MESSAGE && AgSvcFromChat(ups[i].chat_id)
+              && AgTgIsCommandText(ups[i].text, g_svc_lock_texts, g_svc_lock_text_count)
+              && AgTgCommandFresh(ups[i].date, now_gmt, AG_SVC_COMMAND_MAX_AGE))
+        {
+         taken++;
+         AgSvcCardClose();
+         lock = true;
+        }
+     }
+   if(lock)
+      AgSvcLockCommand(now);
+   return taken;
+  }
+
+//--- section 4: both update types, at most 20 updates, every request with
+//--- the timeout constant; a failed or an unparsed poll backs off
 void AgSvcPoll(const datetime now)
   {
    g_svc_last_poll = now;
    string url = "https://api.telegram.org/bot" + TelegramToken + "/getUpdates?offset="
-              + (string)g_svc_offset + "&timeout=0&allowed_updates=%5B%22message%22%5D";
+              + (string)g_svc_offset + "&timeout=0&limit=20&allowed_updates=%5B%22message%22%2C%22callback_query%22%5D";
    string answer = "";
    int    err = 0, ms = 0;
    int    http = AgSvcRequest("GET", url, "", "", AG_SVC_TIMEOUT_MS, answer, err, ms);
    if(http != 200)
      {
       //--- 409: a webhook on the bot or a second poller; clearing it is the
-      //--- owner's act. Every failure backs the poll off, up to 300 s.
+      //--- owner's act. Every failure backs the poll off, up to 300 s idle
+      //--- and 10 s while a card is open.
       AgInfo(AgTgFailedLine(0, "poll", http, err, ms));
-      g_svc_poll_interval = MathMin(g_svc_poll_interval * 2, AG_SVC_BACKOFF_MAX);
+      g_svc_poll_fails++;
       return;
      }
-   g_svc_poll_interval = AG_SVC_POLL_SECONDS;
    long max_id  = -1;
    int  ignored = 0;
    bool ok      = false;
@@ -1199,18 +1815,104 @@ void AgSvcPoll(const datetime now)
    if(!ok)
      {
       AgInfo(AgTgFailedLine(0, "poll", http, -1, ms));
+      g_svc_poll_fails++;   // an answer that does not parse backs off the same way
       return;
      }
+   g_svc_poll_fails = 0;
    if(max_id >= 0)
       g_svc_offset = max_id + 1;   // the next poll confirms everything returned
+   ignored -= AgSvcLockUpdates(answer, now);
    if(matched + ignored > 0)
       AgInfo(AgTgInboundLine(matched, ignored));
    if(matched > 0)
       AgSvcEnqueue(AgSvcStatusText(now), "REPLY", 0, 0, (long)now, 0, 0);   // several commands, one reply
   }
 
+//--- the body of the card's send (message_id 0) or of an edit: F10's HTML
+//--- form with the headline bold, and the keyboard; the send without sound
+//--- (Q23 (B)), an edit raising none of its own
+string AgSvcLockBody(const string text, const string keys, const long message_id)
+  {
+   string body = "{\"chat_id\":\"" + TelegramChatId + "\"";
+   if(message_id > 0)
+      body += ",\"message_id\":" + (string)message_id;
+   body += ",\"text\":\"" + AgJsonEscape(AgTgHtmlBold(text)) + "\",\"parse_mode\":\"HTML\"";
+   if(message_id == 0)
+      body += ",\"disable_web_page_preview\":true"
+              + (AgTgSilent("LOCK_CARD", 0, false) ? ",\"disable_notification\":true" : "");
+   return body + ",\"reply_markup\":" + keys + "}";
+  }
+
+//--- the first of the card's requests: an answer to a press, the card's send
+//--- or an edit; one attempt each, every one with the timeout constant
+void AgSvcDoOp(const datetime now)
+  {
+   int    kind = g_op_kind[0];
+   string text = g_op_text[0];
+   string ref  = g_op_ref[0];
+   string keys = g_op_keys[0];
+   int    card = g_op_card[0];
+   AgSvcOpDropFirst();
+   string head   = "Content-Type: application/json; charset=utf-8\r\n";
+   string base   = "https://api.telegram.org/bot" + TelegramToken;
+   string answer = "";
+   int    err = 0, ms = 0;
+   if(kind == AG_SVC_OP_ANSWER)
+     {
+      string body = "{\"callback_query_id\":\"" + AgJsonEscape(ref) + "\""
+                  + (text == "" ? "" : ",\"text\":\"" + AgJsonEscape(text) + "\"") + "}";
+      int http = AgSvcRequest("POST", base + "/answerCallbackQuery", head, body, AG_SVC_TIMEOUT_MS, answer, err, ms);
+      if(http == 200)
+         AgInfo(AgTgSentLine(0, "LOCK_ANSWER", http, ms));
+      else
+         AgInfo(AgTgFailedLine(0, "LOCK_ANSWER", http, err, ms));
+      return;
+     }
+   if(kind == AG_SVC_OP_CARD)
+     {
+      int  http = AgSvcRequest("POST", base + "/sendMessage", head, AgSvcLockBody(text, keys, 0), AG_SVC_TIMEOUT_MS,
+                               answer, err, ms);
+      long id   = (http == 200) ? AgTgSentMessageId(answer) : 0;
+      if(id > 0)
+        {
+         AgInfo(AgTgSentLine(0, "LOCK_CARD", http, ms));
+         g_svc_msg_card = card;
+         g_svc_msg_id   = id;
+         return;
+        }
+      AgInfo(AgTgFailedLine(0, "LOCK_CARD", http, err, ms));
+      if(card == g_svc_card_id)
+         AgSvcCardClose();   // no message to edit: the card dies, a new lock text brings a new one
+      return;
+     }
+   //--- an edit: of the message given, a verdict's, or of the card whose
+   //--- message id is known
+   long msg = (ref != "") ? StringToInteger(ref) : ((card == g_svc_msg_card) ? g_svc_msg_id : 0);
+   if(msg <= 0)
+      return;
+   int http = AgSvcRequest("POST", base + "/editMessageText", head, AgSvcLockBody(text, keys, msg),
+                           AG_SVC_TIMEOUT_MS, answer, err, ms);
+   if(http == 200)
+      AgInfo(AgTgSentLine(0, "LOCK_EDIT", http, ms));
+   else
+      AgInfo(AgTgFailedLine(0, "LOCK_EDIT", http, err, ms));
+  }
+
 void AgSvcNetwork(const datetime now)
   {
+   //--- the Telegram lock (section 4): the card's requests first, an answer to
+   //--- a press or an edit, then the fast poll while a card is open, then the
+   //--- order below
+   if(g_svc_tg_on && g_op_count > 0)
+     {
+      AgSvcDoOp(now);
+      return;
+     }
+   if(g_svc_cmd_on && AgSvcCardOpen() && now - g_svc_last_poll >= AgSvcPollInterval())
+     {
+      AgSvcPoll(now);
+      return;
+     }
    bool send_ready = g_svc_tg_on && now >= g_svc_next_send && now >= g_svc_retry_until
                      && now >= g_svc_backoff_until;
    //--- after a Telegram outage of 60 s or more the S11 notice goes first,
@@ -1236,7 +1938,7 @@ void AgSvcNetwork(const datetime now)
       AgSvcPing(now);
       return;
      }
-   if(g_svc_cmd_on && now - g_svc_last_poll >= g_svc_poll_interval)
+   if(g_svc_cmd_on && now - g_svc_last_poll >= AgSvcPollInterval())
       AgSvcPoll(now);
   }
 
@@ -1267,12 +1969,21 @@ void AgSvcStartLogin(const long login)
    ArrayResize(g_out_local, 0);
    ArrayResize(g_out_notkept, 0);
    ArrayResize(g_out_heldback, 0);
+   ArrayResize(g_out_silent, 0);
    g_svc_live         = AG_SVC_LIVE_UNKNOWN;
    g_svc_seen_fresh   = false;
    g_svc_alerted      = false;
    g_svc_s14_anchor   = 0;
    g_svc_lock_count   = 0;
    ArrayResize(g_svc_lock_times, 0);
+   //--- the Telegram lock: a login change closes the open card (3.2 step 10) and
+   //--- ends a request in flight, whose result is now out of reach
+   AgSvcCardClose();
+   AgSvcOpClear();
+   g_svc_req_stamp = 0;
+   g_svc_req_card  = 0;
+   g_svc_req_msg   = 0;
+   g_svc_req_code  = 0;
   }
 
 void AgSvcLoop()
@@ -1297,6 +2008,8 @@ void AgSvcLoop()
    AgSvcLiveness(live, hb, id, now);
    AgSvcReportRefusal();
    AgSvcStatusSlot(now);
+   if(g_svc_tg_on)
+      AgSvcCardTick(now);   // the Telegram lock: the card's timers and the guardian's result
    AgSvcNetwork(now);
   }
 
@@ -1354,6 +2067,10 @@ void OnStart()
    if(!language_known)
       AgWarn("alerts config|TelegramLanguage is not a known value, English is used; Telegram stays on");
    g_svc_command_count = AgTgAllCommandTexts(g_svc_commands);
+   //--- the Telegram lock: the eleven lock texts, each matched whole whatever the
+   //--- language input says (PTL-6 Q15), and this start's session number (16.3)
+   g_svc_lock_text_count = AgTgLockCommandTexts(g_svc_lock_texts);
+   g_svc_session         = (long)g_svc_started;
    AgInfo(AgTgServiceStartedLine(AG_SVC_BUILD_LABEL, login, telegram, heartbeat, g_svc_cmd_on ? "on" : "off"));
    AgInfo("alerts language|set=" + (g_svc_hebrew ? "he" : "en"));
 

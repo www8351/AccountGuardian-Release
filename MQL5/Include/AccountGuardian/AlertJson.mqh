@@ -12,6 +12,10 @@
 #ifndef AG_ALERT_JSON_MQH
 #define AG_ALERT_JSON_MQH
 
+//--- the state codes and the codes of the Telegram lock; the service and the
+//--- vectors script include it first already
+#include <AccountGuardian/AlertQueue.mqh>
+
 #define AG_JSON_STRING 1
 #define AG_JSON_NUMBER 2
 #define AG_JSON_TRUE   3
@@ -396,6 +400,267 @@ int AgTgMatchCommands(const string answer, const string command, const string ch
    return AgTgMatchCommandAny(answer, commands, 1, chat_id, now_gmt, max_age, max_id, ignored, ok);
   }
 
+//+------------------------------------------------------------------+
+//| THE TELEGRAM LOCK, the personal edition (PTL-1, PTL-5): the      |
+//| poll's second reader. One record per update of a getUpdates      |
+//| answer: a message, a press of an inline button (callback_query), |
+//| or another kind. AgTgMatchCommandAny above stays as it is and    |
+//| keeps the status command; this reader serves the lock texts and  |
+//| the presses. Numbers keep their text exactly as sent.            |
+//+------------------------------------------------------------------+
+#define AG_TG_UPDATE_OTHER    0
+#define AG_TG_UPDATE_MESSAGE  1
+#define AG_TG_UPDATE_CALLBACK 2
+
+struct AgTgUpdate
+  {
+   long     update_id;
+   int      kind;          // AG_TG_UPDATE_*
+   string   chat_id;       // message.chat.id, or callback_query.message.chat.id
+   string   sender_id;     // message.from.id, or callback_query.from.id
+   string   text;          // message.text
+   long     date;          // message.date, UTC seconds; a press carries none, 0
+   string   callback_id;   // callback_query.id
+   string   data;          // callback_query.data
+   long     message_id;    // callback_query.message.message_id
+  };
+
+//--- the value at a path when it is of the kind given, else ""
+string AgJsonValueOf(const string &paths[], const string &values[], const int &kinds[], const int count,
+                     const string path, const int kind)
+  {
+   int at = AgJsonFind(paths, count, path);
+   if(at < 0 || kinds[at] != kind)
+      return "";
+   return values[at];
+  }
+
+//--- every update of one answer, in order; max_id is the highest update_id
+//--- seen, -1 when there is none; ok is false when the answer does not parse
+//--- or does not read "ok":true
+int AgTgReadUpdates(const string answer, AgTgUpdate &out[], long &max_id, bool &ok)
+  {
+   max_id = -1;
+   ok     = false;
+   ArrayResize(out, 0);
+   string paths[];
+   string values[];
+   int    kinds[];
+   int    count = 0;
+   if(!AgJsonParse(answer, paths, values, kinds, count))
+      return 0;
+   int ok_at = AgJsonFind(paths, count, "ok");
+   if(ok_at < 0 || kinds[ok_at] != AG_JSON_TRUE)
+      return 0;
+   ok = true;
+   int n = 0;
+   for(int i = 0; i < 1000; i++)
+     {
+      string base = "result[" + (string)i + "]";
+      string id = AgJsonValueOf(paths, values, kinds, count, base + ".update_id", AG_JSON_NUMBER);
+      if(id == "")
+         break;
+      AgTgUpdate u;
+      u.update_id   = StringToInteger(id);
+      u.kind        = AG_TG_UPDATE_OTHER;
+      u.chat_id     = "";
+      u.sender_id   = "";
+      u.text        = "";
+      u.date        = 0;
+      u.callback_id = "";
+      u.data        = "";
+      u.message_id  = 0;
+      if(u.update_id > max_id)
+         max_id = u.update_id;
+      string m_chat = AgJsonValueOf(paths, values, kinds, count, base + ".message.chat.id", AG_JSON_NUMBER);
+      string c_id   = AgJsonValueOf(paths, values, kinds, count, base + ".callback_query.id", AG_JSON_STRING);
+      if(m_chat != "")
+        {
+         u.kind      = AG_TG_UPDATE_MESSAGE;
+         u.chat_id   = m_chat;
+         u.sender_id = AgJsonValueOf(paths, values, kinds, count, base + ".message.from.id", AG_JSON_NUMBER);
+         u.text      = AgJsonValueOf(paths, values, kinds, count, base + ".message.text", AG_JSON_STRING);
+         u.date      = StringToInteger(AgJsonValueOf(paths, values, kinds, count, base + ".message.date",
+                                                     AG_JSON_NUMBER));
+        }
+      else if(c_id != "")
+        {
+         u.kind        = AG_TG_UPDATE_CALLBACK;
+         u.callback_id = c_id;
+         u.sender_id   = AgJsonValueOf(paths, values, kinds, count, base + ".callback_query.from.id", AG_JSON_NUMBER);
+         u.chat_id     = AgJsonValueOf(paths, values, kinds, count, base + ".callback_query.message.chat.id",
+                                       AG_JSON_NUMBER);
+         u.data        = AgJsonValueOf(paths, values, kinds, count, base + ".callback_query.data", AG_JSON_STRING);
+         u.message_id  = StringToInteger(AgJsonValueOf(paths, values, kinds, count,
+                                                       base + ".callback_query.message.message_id", AG_JSON_NUMBER));
+        }
+      ArrayResize(out, n + 1);
+      out[n] = u;
+      n++;
+     }
+   return n;
+  }
+
+//--- a message's date within max_age of now, both ways, as the status command's (item 5)
+bool AgTgCommandFresh(const long date, const long now_gmt, const int max_age)
+  {
+   return now_gmt - date <= max_age && date - now_gmt <= max_age;
+  }
+
+//--- section 4: the poll's interval, idle every 10 s and every 2 s while a
+//--- card or its review is open, doubled after each failed or unparsed
+//--- poll up to 300 s idle and 10 s while a card is open
+int AgTgPollInterval(const bool card_open, const int failures, const int idle, const int fast,
+                     const int idle_max, const int fast_max)
+  {
+   int base = card_open ? fast : idle;
+   int cap  = card_open ? fast_max : idle_max;
+   int v    = base;
+   for(int i = 0; i < failures && v < cap; i++)
+      v *= 2;
+   return (v > cap) ? cap : v;
+  }
+
+//--- 3.2 step 2, Q10 (A), Q12 (A): why no card is offered, 0 when one is: a
+//--- chat id that is not a private chat's, then the guardian not running by
+//--- the service's own liveness and snapshot, syncing, or in SAFE_HALT. A
+//--- disconnected terminal or RESYNC is not visible here; the guardian
+//--- refuses those at its intake.
+int AgTgLockOfferWhy(const bool chat_private, const bool fresh, const int state)
+  {
+   if(!chat_private)
+      return AG_TGLOCK_WHY_NOT_PRIVATE;
+   if(!fresh)
+      return AG_TGLOCK_WHY_NOT_RUNNING;
+   if(state == AG_STATE_ACTIVE || state == AG_STATE_LOCKED)
+      return 0;
+   if(state == AG_STATE_SYNCING)
+      return AG_TGLOCK_WHY_SYNCING;
+   if(state == AG_STATE_SAFE_HALT)
+      return AG_TGLOCK_WHY_SAFE_HALT;
+   return AG_TGLOCK_WHY_NOT_RUNNING;
+  }
+
+//+------------------------------------------------------------------+
+//| THE CARD (3.2, 16.4), in the service's memory: its stages and    |
+//| what a press does, pure functions of the stage, the button and   |
+//| the service's tick count, so the vectors run them on an injected |
+//| clock.                                                           |
+//+------------------------------------------------------------------+
+#define AG_TGLOCK_STAGE_NONE    0   // no card open
+#define AG_TGLOCK_STAGE_CHOOSE  1   // the four choices, for the 120 s of the card
+#define AG_TGLOCK_STAGE_REVIEW  2   // a review, Back only
+#define AG_TGLOCK_STAGE_ARMED   3   // the review with Back and Lock, from 3 s after it opened
+#define AG_TGLOCK_STAGE_WAIT    4   // sent to the guardian, its answer awaited for 20 s
+#define AG_TGLOCK_STAGE_CLOSED  5   // timed out, or the wait over: the card is closed
+#define AG_TGLOCK_PRESS_CHOICE  1   // a choice: the review opens
+#define AG_TGLOCK_PRESS_BACK    2   // back to the choices
+#define AG_TGLOCK_PRESS_LOCK    3   // Lock: the request is written
+#define AG_TGLOCK_PRESS_USED    4   // a button used before, or no button of this stage
+
+//--- the card's stage once time has passed, on the tick count in ms: the
+//--- choice stage closes card_ms after the card's send, a review review_ms
+//--- after its opening, Lock arms arm_ms after it, and the wait for the
+//--- guardian's answer ends result_ms after the write
+int AgTgCardStageAt(const int stage, const ulong opened, const ulong review, const ulong sent, const ulong now,
+                    const ulong card_ms, const ulong review_ms, const ulong arm_ms, const ulong result_ms)
+  {
+   if(stage == AG_TGLOCK_STAGE_CHOOSE)
+      return (now - opened >= card_ms) ? AG_TGLOCK_STAGE_CLOSED : stage;
+   if(stage == AG_TGLOCK_STAGE_REVIEW || stage == AG_TGLOCK_STAGE_ARMED)
+     {
+      if(now - review >= review_ms)
+         return AG_TGLOCK_STAGE_CLOSED;
+      if(stage == AG_TGLOCK_STAGE_REVIEW && now - review >= arm_ms)
+         return AG_TGLOCK_STAGE_ARMED;
+      return stage;
+     }
+   if(stage == AG_TGLOCK_STAGE_WAIT)
+      return (now - sent >= result_ms) ? AG_TGLOCK_STAGE_CLOSED : stage;
+   return stage;
+  }
+
+//--- what a press does in a stage: a button counts once (used holds the
+//--- buttons used, as |15|BACK|), and only in the stage it belongs to
+int AgTgCardPress(const int stage, const string action, const string used)
+  {
+   if(StringFind(used, "|" + action + "|") >= 0)
+      return AG_TGLOCK_PRESS_USED;
+   bool choice = (action == "15" || action == "30" || action == "60" || action == "EOD");
+   if(stage == AG_TGLOCK_STAGE_CHOOSE && choice)
+      return AG_TGLOCK_PRESS_CHOICE;
+   if((stage == AG_TGLOCK_STAGE_REVIEW || stage == AG_TGLOCK_STAGE_ARMED) && action == "BACK")
+      return AG_TGLOCK_PRESS_BACK;
+   if(stage == AG_TGLOCK_STAGE_ARMED && action == "LOCK")
+      return AG_TGLOCK_PRESS_LOCK;
+   return AG_TGLOCK_PRESS_USED;
+  }
+
+//--- result.message_id of a sendMessage answer, 0 when the answer is not ok
+long AgTgSentMessageId(const string answer)
+  {
+   string paths[];
+   string values[];
+   int    kinds[];
+   int    count = 0;
+   if(!AgJsonParse(answer, paths, values, kinds, count))
+      return 0;
+   int ok_at = AgJsonFind(paths, count, "ok");
+   if(ok_at < 0 || kinds[ok_at] != AG_JSON_TRUE)
+      return 0;
+   return StringToInteger(AgJsonValueOf(paths, values, kinds, count, "result.message_id", AG_JSON_NUMBER));
+  }
+
+//--- one inline button as JSON (InlineKeyboardButton: text and callback_data)
+string AgTgInlineButton(const string label, const string data)
+  {
+   return "{\"text\":\"" + AgJsonEscape(label) + "\",\"callback_data\":\"" + AgJsonEscape(data) + "\"}";
+  }
+
+//+------------------------------------------------------------------+
+//| FEWER MESSAGES AND LESS SOUND, the personal edition (PTL-2;      |
+//| PTL-5 Q21 (C), Q22 (B), Q23 (B); PTL-10). Protected means the    |
+//| guardian FRESH and its snapshot ACTIVE or LOCKED.                |
+//+------------------------------------------------------------------+
+bool AgTgProtected(const bool fresh, const int state)
+  {
+   return fresh && (state == AG_STATE_ACTIVE || state == AG_STATE_LOCKED);
+  }
+
+//--- the status at a change of the 4 hour local slot: the slot of the daily
+//--- hour, 08:00, in every state; every other slot only while not protected
+bool AgTgStatusDue(const long slot, const bool protected_, const int daily_hour)
+  {
+   return (slot % 86400) / 3600 == daily_hour || !protected_;
+  }
+
+//--- the messages sent with disable_notification, visible in the chat without
+//--- sound (Q23 (B), PTL-6 Q23, PTL-10): the status while protected, the
+//--- command reply, the end of day summary, the 50 percent alert, connection
+//--- back, sweep finished, late close completed, the lock released (S8 and
+//--- S25 released), trading restored, the guardian responding again, the
+//--- server clock jump, and the lock card with its notice that no card is
+//--- offered. Every other message sounds: every lock, breach, stop, halt,
+//--- blocked and failure message, S8 and S25 locked again, the status while
+//--- not protected, a refused lock, no answer and the late press message.
+//--- variant is x[0] of the event: the level of S9, 1 released or 2 locked
+//--- again for S8 and S25, 1 blocked for S12.
+bool AgTgSilent(const string cls, const int variant, const bool protected_)
+  {
+   if(cls == "STATUS")
+      return protected_;
+   if(cls == "REPLY" || cls == "S14" || cls == "S10" || cls == "S6C" || cls == "S6F" || cls == "LIVE_BACK"
+      || cls == "S20" || cls == "LOCK_CARD" || cls == "LOCK_NA")
+      return true;
+   if(cls == "S9")
+      return variant == 50;
+   if(cls == "S8" || cls == "S25")
+      return variant == 1;
+   if(cls == "S12")
+      return variant != 1;
+   return false;
+  }
+
 //--- parameters.retry_after of a 429 answer, 0 when absent
 int AgTgRetryAfter(const string answer)
   {
@@ -454,6 +719,13 @@ bool AgTgChatIdValid(const string c)
       if(!AgTgCharIsDigit(StringGetCharacter(c, i)))
          return false;
    return true;
+  }
+
+//--- the Telegram lock, Q10 (A): a private chat's id, the user's own id, is
+//--- positive; a group's and a channel's are negative
+bool AgTgChatIsPrivate(const string chat_id)
+  {
+   return AgTgChatIdValid(chat_id) && StringGetCharacter(chat_id, 0) != '-';
   }
 
 //--- https://hc-ping.com/ and a UUID in the 8, 4, 4, 4, 12 shape

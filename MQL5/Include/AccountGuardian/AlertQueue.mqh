@@ -115,6 +115,10 @@ string AgTgQueuePath(const long login) { return AG_FILES_DIR + "\\tgqueue_" + (s
 string AgGvTgAck(const long login)     { return "AG_TGACK_" + (string)login; }
 string AgGvTgRefused(const long login) { return "AG_TGREFUSED_" + (string)login; }
 string AgGvTgRefSeen(const long login) { return "AG_TGREFSEEN_" + (string)login; }
+//--- the personal Telegram lock (PTL-5 Q1 (A), Q4 (A)): the request the
+//--- service writes at the Lock press, and the result the EA writes back
+string AgGvTgLockReq(const long login) { return "AG_TGLOCKREQ_" + (string)login; }
+string AgGvTgLockRes(const long login) { return "AG_TGLOCKRES_" + (string)login; }
 
 string AgTgCodeText(const int code)
   {
@@ -316,6 +320,184 @@ string AgTgNum(const double v)
    if(MathAbs(v - r) < 0.000001 && MathAbs(r) < 1000000000000000.0)
       return (string)(long)r;
    return AgTgMoney(v);
+  }
+
+//+------------------------------------------------------------------+
+//| THE TELEGRAM LOCK, the personal edition (PTL-1; PTL-5 Q1 (A),    |
+//| Q3 (B), Q4 (A); section 16 of the plan of the personal Telegram  |
+//| lock). The service writes one request number at the Lock press,  |
+//| the EA writes one result number back, each on its own global     |
+//| variable named above, and the card's buttons carry a short data  |
+//| text. Pure functions of their arguments: no clock is read and no |
+//| global variable is touched here; the callers read the clocks and |
+//| make the one write each.                                         |
+//+------------------------------------------------------------------+
+//--- the request, V = T * 1,000,000 + F * 100,000 + P * 10 + K (16.1)
+#define AG_TGLOCK_T_MIN           1000000000   // T, whole seconds of the service's local clock at the press
+#define AG_TGLOCK_T_MAX           4102444800
+#define AG_TGLOCK_V_LIMIT         9007199254740992.0   // 2^53: every whole number below it is exact in a double
+#define AG_TGLOCK_FORM_DURATION   1   // equals AG_ML_FORM_DURATION of the lockout
+#define AG_TGLOCK_FORM_END_OF_DAY 2   // equals AG_ML_FORM_END_OF_DAY of the lockout
+#define AG_TGLOCK_DAY_MOD         10000
+#define AG_TGLOCK_MAX_AGE         15   // seconds between T and the EA's own local clock (PTL-6 Q3)
+//--- the result, R = T * 100 + C (16.2)
+#define AG_TGLOCK_RES_ENGAGED     1
+#define AG_TGLOCK_RES_EXTENDED    2
+#define AG_TGLOCK_RES_REFUSED     10   // plus the lockout's own refusal code, 11 to 16
+#define AG_TGLOCK_RES_TOO_OLD     30
+#define AG_TGLOCK_RES_DAY_MOVED   32
+#define AG_TGLOCK_RES_PANEL       33
+//--- the button data, L|<session>|<card>|<action> (16.3)
+#define AG_TGLOCK_CARD_MAX        99999
+#define AG_TGLOCK_DATA_MAX_BYTES  64
+//--- why no card is offered (3.2 step 2, Q10 (A), Q12 (A)), the lines of draft L12
+#define AG_TGLOCK_WHY_NOT_RUNNING 1
+#define AG_TGLOCK_WHY_SYNCING     2
+#define AG_TGLOCK_WHY_SAFE_HALT   3
+#define AG_TGLOCK_WHY_NOT_PRIVATE 4
+//--- the short answers to a press (draft L15)
+#define AG_TGLOCK_ANSWER_SENT     1
+#define AG_TGLOCK_ANSWER_CLOSED   2
+#define AG_TGLOCK_ANSWER_USED     3
+
+//--- K, the check digit of a request
+int AgTgLockDigit(const long t, const int form, const int p)
+  {
+   return (int)((t + 7 * form + 13 * p) % 10);
+  }
+
+//--- V of a request; exact in a double for every T, F and P of its ranges
+long AgTgLockPack(const long t, const int form, const int p)
+  {
+   return t * 1000000 + (long)form * 100000 + (long)p * 10 + AgTgLockDigit(t, form, p);
+  }
+
+//--- the four fields of a value read from the global variable; false when
+//--- it is not a whole number from 0 to below 2^53
+bool AgTgLockUnpack(const double v, long &t, int &form, int &p, int &k)
+  {
+   t    = 0;
+   form = 0;
+   p    = 0;
+   k    = 0;
+   if(!MathIsValidNumber(v) || v < 0.0 || v >= AG_TGLOCK_V_LIMIT || v != MathFloor(v))
+      return false;
+   long n = (long)v;
+   long r = n % 1000000;
+   t    = n / 1000000;
+   form = (int)(r / 100000);
+   p    = (int)((r % 100000) / 10);
+   k    = (int)(r % 10);
+   return true;
+  }
+
+//--- a request the guardian may act on: decodable, its check digit right,
+//--- T in its range, and either a duration of 15, 30 or 60 minutes or the
+//--- end of the day with its day number; anything else is refused as not
+//--- understood, code 15 (16.1, Q16: no typed end time)
+bool AgTgLockValid(const double v, long &t, int &form, int &p)
+  {
+   int k = 0;
+   if(!AgTgLockUnpack(v, t, form, p, k))
+      return false;
+   if(k != AgTgLockDigit(t, form, p))
+      return false;
+   if(t < AG_TGLOCK_T_MIN || t > AG_TGLOCK_T_MAX)
+      return false;
+   if(form == AG_TGLOCK_FORM_DURATION)
+      return p == 15 || p == 30 || p == 60;
+   return form == AG_TGLOCK_FORM_END_OF_DAY;
+  }
+
+//--- PTL-6 Q3: the one check on the computer's local clock, which can only
+//--- refuse; the EA passes its own local clock, and both directions count
+bool AgTgLockAgeOk(const long now_local, const long t)
+  {
+   long d = now_local - t;
+   if(d < 0)
+      d = -d;
+   return d <= AG_TGLOCK_MAX_AGE;
+  }
+
+//--- P of an end of day request: the day number of the next daily anchor
+//--- after server time t, through AgNextDayAnchor, the one day boundary
+int AgTgLockDayNumber(const datetime t)
+  {
+   return (int)(((long)AgNextDayAnchor(t) / 86400) % AG_TGLOCK_DAY_MOD);
+  }
+
+//--- a value equal to the one seen is ignored; any other is new, a smaller one included
+bool AgTgLockIsNew(const double v, const double seen) { return v != seen; }
+
+//--- R of a result: the request's stamp and the code of 16.2
+long AgTgLockResPack(const long t, const int code) { return t * 100 + code; }
+
+bool AgTgLockResKnown(const int code)
+  {
+   return code == AG_TGLOCK_RES_ENGAGED || code == AG_TGLOCK_RES_EXTENDED
+       || (code >= AG_TGLOCK_RES_REFUSED + 1 && code <= AG_TGLOCK_RES_REFUSED + 6)
+       || code == AG_TGLOCK_RES_TOO_OLD || code == AG_TGLOCK_RES_DAY_MOVED || code == AG_TGLOCK_RES_PANEL;
+  }
+
+//--- the stamp and the code of a result read back; false when the value is
+//--- not a whole number from 0 to below 2^53 or the code is not one of 16.2
+bool AgTgLockResUnpack(const double r, long &t, int &code)
+  {
+   t    = 0;
+   code = 0;
+   if(!MathIsValidNumber(r) || r < 0.0 || r >= AG_TGLOCK_V_LIMIT || r != MathFloor(r))
+      return false;
+   long n = (long)r;
+   t    = n / 100;
+   code = (int)(n % 100);
+   return AgTgLockResKnown(code);
+  }
+
+//--- the actions a button carries: the four choices, Back and Lock
+bool AgTgLockActionKnown(const string a)
+  {
+   return a == "15" || a == "30" || a == "60" || a == "EOD" || a == "BACK" || a == "LOCK";
+  }
+
+string AgTgLockCallbackData(const long session, const int card, const string action)
+  {
+   return "L|" + (string)session + "|" + (string)card + "|" + action;
+  }
+
+//--- a press counts only when its data parses and names this session and
+//--- the open card (16.3). why names a drop: data, session or closed.
+//--- open_card is 0 while no card is open. Every number is read back to the
+//--- same text, so no leading zero or sign passes.
+bool AgTgLockCallbackParse(const string data, const long session, const int open_card,
+                           string &action, string &why)
+  {
+   action = "";
+   why    = "data";
+   if(StringLen(data) > AG_TGLOCK_DATA_MAX_BYTES)
+      return false;
+   string f[];
+   if(StringSplit(data, '|', f) != 4 || f[0] != "L" || !AgTgLockActionKnown(f[3]))
+      return false;
+   if(StringLen(f[1]) != 10 || !AgTgIsInteger(f[1]) || StringLen(f[2]) < 1 || StringLen(f[2]) > 5
+      || !AgTgIsInteger(f[2]))
+      return false;
+   long s = StringToInteger(f[1]);
+   int  c = (int)StringToInteger(f[2]);
+   if(f[1] != (string)s || f[2] != (string)c || s < 1000000000 || c < 1 || c > AG_TGLOCK_CARD_MAX)
+      return false;
+   if(s != session)
+     {
+      why = "session";
+      return false;
+     }
+   if(open_card <= 0 || c != open_card)
+     {
+      why = "closed";
+      return false;
+     }
+   action = f[3];
+   why    = "";
+   return true;
   }
 
 //+------------------------------------------------------------------+
@@ -710,6 +892,48 @@ string AgTgInboundLine(const int matched, const int ignored)
 string AgTgStoppingLine(const int unsent)
   {
    return "alerts service stopping|unsent=" + (string)unsent;
+  }
+
+//--- the Telegram lock, the service's lines (section 17.3 of the plan of the
+//--- personal Telegram lock): numbers and fixed words only, so that no line
+//--- can carry the token, the chat id or a URL
+string AgTgLockCardLine(const int id) { return "alerts lock|card|id=" + (string)id; }
+
+string AgTgLockChoiceLine(const int id, const int form, const int value)
+  {
+   return "alerts lock|choice|id=" + (string)id + "|form="
+        + (form == AG_TGLOCK_FORM_DURATION ? "duration" : "end_of_session") + "|value=" + (string)value;
+  }
+
+string AgTgLockArmedLine(const int id) { return "alerts lock|armed|id=" + (string)id; }
+
+string AgTgLockRequestLine(const int id, const long stamp, const long value)
+  {
+   return "alerts lock|request|id=" + (string)id + "|stamp=" + (string)stamp + "|value=" + (string)value;
+  }
+
+string AgTgLockResultLine(const int id, const int code, const long ms)
+  {
+   return "alerts lock|result|id=" + (string)id + "|code=" + (string)code + "|ms=" + (string)ms;
+  }
+
+string AgTgLockNoAnswerLine(const int id) { return "alerts lock|no answer|id=" + (string)id; }
+
+string AgTgLockTimedOutLine(const int id) { return "alerts lock|timed out|id=" + (string)id; }
+
+//--- why is one of the fixed words closed, used, session, chat or data
+string AgTgLockDroppedLine(const string why) { return "alerts lock|dropped|why=" + why; }
+
+string AgTgLockNotOfferedLine(const int why)
+  {
+   string w = "not running";
+   if(why == AG_TGLOCK_WHY_SYNCING)
+      w = "syncing";
+   else if(why == AG_TGLOCK_WHY_SAFE_HALT)
+      w = "safe halt";
+   else if(why == AG_TGLOCK_WHY_NOT_PRIVATE)
+      w = "not private";
+   return "alerts lock|not offered|why=" + w;
   }
 
 #endif // AG_ALERT_QUEUE_MQH

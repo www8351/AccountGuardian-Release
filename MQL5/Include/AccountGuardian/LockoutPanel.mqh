@@ -39,6 +39,8 @@ struct AgManualRequest
    int      minutes;
    datetime clicked;   // AgServerNow at the click, the confirmation instant (ML-5)
    datetime end;
+   int      source;    // AG_ML_SOURCE_PANEL, or AG_ML_SOURCE_TELEGRAM for the EA's Telegram intake
+   long     stamp;     // the service's stamp of a Telegram request, 0 for the panel
   };
 
 AgManualRequest g_ag_panel_request;
@@ -175,6 +177,8 @@ void AgPanelInitReset()
    g_ag_panel_request.minutes = 0;
    g_ag_panel_request.clicked = 0;
    g_ag_panel_request.end     = 0;
+   g_ag_panel_request.source  = AG_ML_SOURCE_PANEL;
+   g_ag_panel_request.stamp   = 0;
    g_ag_panel_stage        = AG_PANEL_IDLE;
    g_ag_panel_drawn_stage  = -1;
    g_ag_panel_note_shown   = false;
@@ -428,6 +432,8 @@ void AgPanelOnEvent(const int id, const long &lparam, const double &dparam, cons
             g_ag_panel_request.minutes = (g_ag_panel_form == AG_ML_FORM_DURATION) ? g_ag_panel_minutes : 0;
             g_ag_panel_request.clicked = now;
             g_ag_panel_request.end     = end;
+            g_ag_panel_request.source  = AG_ML_SOURCE_PANEL;
+            g_ag_panel_request.stamp   = 0;
             AgInfo(AgManualPanelLine("lock account clicked", g_ag_panel_form, end, now));
             g_ag_panel_note  = "";
             g_ag_panel_stage = AG_PANEL_WAIT;

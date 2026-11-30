@@ -41,6 +41,11 @@
 #define AG_ML_INPUT        5
 #define AG_ML_NOT_LOADED   6
 
+//--- where a request came from: the panel, or the personal Telegram lock
+//--- through the EA's intake (PTL-1)
+#define AG_ML_SOURCE_PANEL     0
+#define AG_ML_SOURCE_TELEGRAM  1
+
 //--- the model, in memory. The record is written only after a load or an
 //--- engagement: never loaded never written, applied to this record by name.
 bool     g_ag_ml_loaded         = false;
@@ -259,6 +264,15 @@ string AgManualPanelLine(const string what, const int form, const datetime end, 
 string AgManualPanelTimedOutLine(const datetime now)
   {
    return "manual lockout panel|review timed out|server=" + AgManualStamp(now);
+  }
+
+//--- a Telegram request the EA's intake put in the request slot (PTL-5 Q5 (A),
+//--- section 17.3 of the personal Telegram lock); stamp is the service's T
+string AgManualTelegramLine(const long stamp, const int form, const int minutes, const datetime end,
+                            const datetime now)
+  {
+   return "manual lockout telegram|request|stamp=" + (string)stamp + "|form=" + AgManualFormName(form)
+        + "|minutes=" + (string)minutes + "|end=" + AgManualStamp(end) + "|server=" + AgManualStamp(now);
   }
 
 string AgManualRefusedLine(const string why, const string at, const string state, const int form,

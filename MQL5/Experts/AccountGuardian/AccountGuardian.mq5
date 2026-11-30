@@ -137,7 +137,7 @@ bool     g_ag_obs_resync_prev      = false;   // edge detector for the RESYNC li
 //--- BUILDER, THEIR OWN JOURNAL LINES AND ALERTS, AND THE PRODUCER ONLY. No
 //--- state, transition, breach test, sweep branch or expiry reads any of
 //--- them, which static row TG-S16 checks by grep, the Stage 6 discipline.
-#define AG_BUILD_LABEL "ML"
+#define AG_BUILD_LABEL "PTL1"
 //--- the account wide trade permission, read once per tick in every state
 //--- (S12 in ACTIVE, rulings of 2026-10-20 and 2026-10-21)
 bool     g_ag_tp_blocked          = false;
@@ -209,6 +209,15 @@ int      g_ag_tg_halt_chain       = 0;
 int      g_ag_tg_init_source_mask = 0;      // S16: 1 the state file unexpired, 2 the lock GV unexpired
 int      g_ag_tg_init_quarantine  = 0;      // S17 at load: bit 0 state, 1 halt, 2 floor, 3 peak, 4 queue, 5 the lockout's record
 bool     g_ag_tg_init_resumed     = false;  // S15
+//--- the personal Telegram lock (PTL-1; PTL-5 Q1 (A), Q3 (B), Q4 (A); plan
+//--- docs/PLAN_PERSONAL_TELEGRAM_LOCK_2026-11-22.md section 3.2): the intake's
+//--- memory, and the outcome AgManualApplyPending captures for the result
+double   g_ag_tglock_seen         = 0.0;    // the request value taken as seen; the value at init counts as seen
+bool     g_ag_tglock_inflight     = false;  // a Telegram request fills the slot, its result not yet written
+long     g_ag_tglock_stamp        = 0;      // T of the request in flight
+int      g_ag_ml_apply_outcome    = AG_ML_OK;
+int      g_ag_ml_apply_source     = AG_ML_SOURCE_PANEL;
+bool     g_ag_ml_apply_extended   = false;
 
 //--- R10, D1f: the two limit inputs are enums whose backing integer is
 //--- the value. Every arithmetic read goes through these two accessors,
@@ -803,6 +812,7 @@ void AgManualApplyPending()
      {
       AgInfo(AgManualRefusedLine(AgManualRefuseName(outcome), "apply", AgStateName(g_ag_state),
                                  r.form, r.end, now));
+      g_ag_ml_apply_outcome = outcome; g_ag_ml_apply_source = r.source;
       AgPanelApplied(false, AgManualRefuseName(outcome));
       return;
      }
@@ -840,7 +850,133 @@ void AgManualApplyPending()
       AgInfo(AgManualExtendedLine(from_end, r.end, r.form, r.minutes, r.clicked));
       AgAlertEvent(AgManualExtendAlert(r.end));
      }
+   g_ag_ml_apply_outcome = AG_ML_OK; g_ag_ml_apply_source = r.source; g_ag_ml_apply_extended = !from_active;
    AgPanelApplied(true, "");
+  }
+
+//+------------------------------------------------------------------+
+//| THE PERSONAL TELEGRAM LOCK (PTL-1, PTL-5, PTL-6; plan            |
+//| docs/PLAN_PERSONAL_TELEGRAM_LOCK_2026-11-22.md sections 3 and    |
+//| 16). The alerts service writes one request number at a Lock      |
+//| press; the EA takes it here once a second, with the panel's own  |
+//| eligibility and extend gate, and fills the panel's one request   |
+//| slot, which AgManualApplyPending applies after the dispatch like |
+//| a click. Nothing here writes the lockout's model, the loss lock, |
+//| the state or a transition, and nothing here reaches the trade    |
+//| API. The one write is the result number for the service.         |
+//+------------------------------------------------------------------+
+//--- the journal name of a refusal code of 16.2
+string AgTgLockRefuseName(const int code)
+  {
+   if(code == AG_TGLOCK_RES_TOO_OLD)
+      return "request older than 15 s";
+   if(code == AG_TGLOCK_RES_DAY_MOVED)
+      return "the daily anchor moved since the review";
+   if(code == AG_TGLOCK_RES_PANEL)
+      return "a panel request is pending";
+   return AgManualRefuseName(code - AG_TGLOCK_RES_REFUSED);
+  }
+
+//--- the result for the service, R = T * 100 + C (16.2), at its one site
+void AgTgLockResultSet(const long stamp, const int code)
+  {
+   GlobalVariableSet(AgGvTgLockRes(g_ag_login), (double)AgTgLockResPack(stamp, code));
+   GlobalVariablesFlush();
+  }
+
+//--- a refusal at the intake: its journal line and its result
+void AgTgLockRefuse(const long stamp, const int code, const int form, const datetime end, const datetime now)
+  {
+   AgInfo(AgManualRefusedLine(AgTgLockRefuseName(code), "telegram", AgStateName(g_ag_state), form, end, now));
+   AgTgLockResultSet(stamp, code);
+  }
+
+//--- OnTimer, after AgPanelRefresh and before the SAFE_HALT return (3.2 step
+//--- 7). The value is taken once: a value equal to the one seen is ignored,
+//--- any other is new. The checks run in the order of the plan, the age on
+//--- the computer's local clock being the one check of PTL-6 Q3, which can
+//--- only refuse; the end is computed here from the server time of this
+//--- tick, the confirmation instant of a Telegram request (PTL-6 Q2).
+void AgTgLockIntake(const bool ml_eligible, const bool ml_locked, const string ml_ext_why)
+  {
+   double v = 0.0;
+   if(!GlobalVariableGet(AgGvTgLockReq(g_ag_login), v))
+      return;
+   if(!AgTgLockIsNew(v, g_ag_tglock_seen))
+      return;
+   g_ag_tglock_seen = v;
+   long     t       = 0;
+   int      form    = 0;
+   int      p       = 0;
+   datetime now     = AgServerNow();
+   if(!AgTgLockValid(v, t, form, p))
+     {
+      AgTgLockRefuse(t, AG_TGLOCK_RES_REFUSED + AG_ML_INPUT, AG_ML_FORM_NONE, 0, now);
+      return;
+     }
+   if(!AgTgLockAgeOk((long)TimeLocal(), t))
+     {
+      AgTgLockRefuse(t, AG_TGLOCK_RES_TOO_OLD, form, 0, now);
+      return;
+     }
+   if(!ml_eligible)
+     {
+      AgTgLockRefuse(t, AG_TGLOCK_RES_REFUSED + (g_ag_ml_loaded ? AG_ML_STATE : AG_ML_NOT_LOADED), form, 0, now);
+      return;
+     }
+   if(ml_locked && ml_ext_why != "")
+     {
+      int gate = (ml_ext_why == AgManualRefuseName(AG_ML_NOT_LATER)) ? AG_ML_NOT_LATER : AG_ML_PAST_ANCHOR;
+      AgTgLockRefuse(t, AG_TGLOCK_RES_REFUSED + gate, form, 0, now);
+      return;
+     }
+   if(form == AG_TGLOCK_FORM_END_OF_DAY && AgTgLockDayNumber(now) != p)
+     {
+      AgTgLockRefuse(t, AG_TGLOCK_RES_DAY_MOVED, form, 0, now);
+      return;
+     }
+   if(g_ag_panel_request.pending)
+     {
+      AgTgLockRefuse(t, AG_TGLOCK_RES_PANEL, form, 0, now);
+      return;
+     }
+   int      minutes = (form == AG_TGLOCK_FORM_DURATION) ? p : 0;
+   datetime end     = AgManualEndFor(now, form, minutes, 0, 0);
+   int      outcome = AgManualCheckEnd(now, end, form, AgManualCurrentEnd());
+   if(outcome != AG_ML_OK)
+     {
+      AgTgLockRefuse(t, AG_TGLOCK_RES_REFUSED + outcome, form, end, now);
+      return;
+     }
+   g_ag_panel_request.pending = true;
+   g_ag_panel_request.form    = form;
+   g_ag_panel_request.minutes = minutes;
+   g_ag_panel_request.clicked = now;
+   g_ag_panel_request.end     = end;
+   g_ag_panel_request.source  = AG_ML_SOURCE_TELEGRAM;
+   g_ag_panel_request.stamp   = t;
+   g_ag_tglock_inflight = true;
+   g_ag_tglock_stamp    = t;
+   AgInfo(AgManualTelegramLine(t, form, minutes, end, now));
+  }
+
+//--- right after AgManualApplyPending: once the slot no longer holds the
+//--- request in flight, its outcome goes back to the service; a request the
+//--- panel put in the slot meanwhile reads as the panel's (16.2, code 33)
+void AgTgLockAfterApply()
+  {
+   if(!g_ag_tglock_inflight || g_ag_panel_request.pending)
+      return;
+   int code = AG_TGLOCK_RES_PANEL;
+   if(g_ag_ml_apply_source == AG_ML_SOURCE_TELEGRAM)
+     {
+      if(g_ag_ml_apply_outcome == AG_ML_OK)
+         code = g_ag_ml_apply_extended ? AG_TGLOCK_RES_EXTENDED : AG_TGLOCK_RES_ENGAGED;
+      else
+         code = AG_TGLOCK_RES_REFUSED + g_ag_ml_apply_outcome;
+     }
+   AgTgLockResultSet(g_ag_tglock_stamp, code);
+   g_ag_tglock_inflight = false;
   }
 
 //--- ML-18, ML-19: the lockout's boot witness at the SYNCING exit. The record
@@ -2045,9 +2181,9 @@ int OnInit()
   {
    g_ag_verbosity = LogVerbosity;
    g_ag_login     = AccountInfoInteger(ACCOUNT_LOGIN);
-   //--- build label, standing rule 7's identity channel: ML names the
-   //--- content of this build, the Manual Lockout (rulings ML-1 to ML-27
-   //--- of 2026-10-22, ML-24 (A)), on top of the Telegram alerts.
+   //--- build label, standing rule 7's identity channel: PTL1 names the
+   //--- content of this build, the personal Telegram lock (PTL-5, Q33 (A)),
+   //--- on top of the Manual Lockout and the Telegram alerts.
    AgInfo("init|build=" + AG_BUILD_LABEL + "|account=" + (string)g_ag_login + "|server=" + AccountInfoString(ACCOUNT_SERVER));
    //--- sweep state is in memory only and starts empty in every image; the
    //--- LOCKED entry resets it again so each lock episode starts from zero
@@ -2058,6 +2194,13 @@ int OnInit()
    //--- Manual Lockout: the panel's stage and any request start afresh, an
    //--- in place re-init included
    AgPanelInitReset();
+   //--- the personal Telegram lock: the request value standing at init counts
+   //--- as seen, so a request never crosses an init (ML-12); nothing in flight
+   g_ag_tglock_seen = 0.0;
+   if(!GlobalVariableGet(AgGvTgLockReq(g_ag_login), g_ag_tglock_seen))
+      g_ag_tglock_seen = 0.0;
+   g_ag_tglock_inflight = false;
+   g_ag_tglock_stamp    = 0;
 
    //--- core config validation (Q4): refuse to run, visibly
    string why = "";
@@ -2374,6 +2517,11 @@ void OnTimer()
    AgPanelRefresh(g_ag_login, ml_eligible, ml_detail, ml_locked, AgManualCurrentEnd(),
                   ml_governs ? AG_MANUAL_REASON_NAME : AgLockReasonName(g_ag_lock_reason),
                   ml_locked && ml_ext_why == "", ml_ext_why, PositionsTotal(), AgSweepCountPendings(), ml_now);
+   //--- the personal Telegram lock (PTL-1): a request the alerts service wrote,
+   //--- taken with the panel's eligibility and extend gate above, before the
+   //--- SAFE_HALT return so a halt still answers it; it fills the panel's one
+   //--- slot, applied below after the dispatch
+   AgTgLockIntake(ml_eligible, ml_locked, ml_ext_why);
 
    //--- Telegram alerts: what the dispatch below starts from, so the producer
    //--- can tell a completed ACTIVE pass from an early return. Read by the
@@ -2463,6 +2611,8 @@ void OnTimer()
    //--- Manual Lockout (ML-10 to ML-15): the request the panel recorded,
    //--- applied after the dispatch, so this tick's breach decision comes first
    AgManualApplyPending();
+   //--- the personal Telegram lock: the outcome of a Telegram request, back to the service
+   AgTgLockAfterApply();
 
    //--- Stage 6: RESYNC entry and exit lines, edge-triggered on the flag the
    //--- Q10 reconnect-coherence gate already maintains. Placed AFTER the
